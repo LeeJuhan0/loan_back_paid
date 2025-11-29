@@ -312,6 +312,17 @@ def apply_mappings_to_dataframe(df: pd.DataFrame) -> pd.DataFrame:
         df["grade_subgrade"] = df["grade_subgrade"].map(map_grade_subgrade).astype(int)
     return df
 
+def save_test_predictions(model_name: str, ids, probs, out_prefix="predictions"):
+    # Ensure probs is numpy array and same length as ids
+    probs = np.array(probs, dtype=float)
+    probs = np.clip(probs, 0.0, 1.0)
+    # round to 4 decimal places
+    probs = np.round(probs, 4)
+    out_df = pd.DataFrame({"id": ids, "loan_paid_back": probs})
+    fname = f"{out_prefix}_{model_name}.csv"
+    out_df.to_csv(fname, index=False)
+    print(f"Saved test predictions for {model_name} -> {fname}")
+
 def main(args):
     train_path = args.train
     test_path = args.test
@@ -332,7 +343,6 @@ def main(args):
         sys.exit(1)
 
     df_train_raw = pd.read_csv(train_path)
-    print(df_train_raw)
     df_test_raw = pd.read_csv(test_path)
 
     # target column
@@ -349,33 +359,29 @@ def main(args):
 
     # Concatenate for consistent mapping/encoding
     df_all = pd.concat([df_train_raw, df_test_raw], keys=["train","test"]).reset_index(level=0).rename(columns={"level_0":"__dataset__"})
-    print(df_all)
     df_all_mapped = apply_mappings_to_dataframe(df_all)
-    print(df_all_mapped)
 
     # For any remaining object columns (not mapped), fallback to LabelEncoder to convert to numeric
-    skip_cols = {"__dataset__", "loan_paid_back"}
+    skip_cols = {"__dataset__", target_col}
     for c in df_all_mapped.columns:
         if c in skip_cols:
             continue
-    # strip column names/strings to avoid hidden whitespace issues
-    if df_all_mapped[c].dtype == object:
-        # ensure we convert strings consistently (strip)
-        df_all_mapped[c] = df_all_mapped[c].astype(str).str.strip()
-        # if the column contains numeric strings, try to coerce to numeric first
-        coerced = pd.to_numeric(df_all_mapped[c], errors="coerce")
-        if coerced.notna().sum() >= (len(df_all_mapped) * 0.5):
-            # if majority looks numeric, fill and use numeric values
-            df_all_mapped[c] = coerced.fillna(df_all_mapped[c])
-            try:
-                df_all_mapped[c] = pd.to_numeric(df_all_mapped[c])
-
-            except Exception:
-                # fallback to LabelEncoder
-                pass
-        # finally label-encode genuinely categorical text
-        le = LabelEncoder()
-        df_all_mapped[c] = le.fit_transform(df_all_mapped[c].astype(str))
+        if df_all_mapped[c].dtype == object:
+            # ensure we convert strings consistently (strip)
+            df_all_mapped[c] = df_all_mapped[c].astype(str).str.strip()
+            # if the column contains numeric strings, try to coerce to numeric first
+            coerced = pd.to_numeric(df_all_mapped[c], errors="coerce")
+            if coerced.notna().sum() >= (len(df_all_mapped) * 0.5):
+                # if majority looks numeric, fill and use numeric values
+                df_all_mapped[c] = coerced.fillna(df_all_mapped[c])
+                try:
+                    df_all_mapped[c] = pd.to_numeric(df_all_mapped[c])
+                    continue
+                except Exception:
+                    pass
+            # finally label-encode genuinely categorical text
+            le = LabelEncoder()
+            df_all_mapped[c] = le.fit_transform(df_all_mapped[c].astype(str))
 
     # Collapse possible one-hot groups (if exist) into ordinal representation for grouped cols
     for g in ["gender","marital_status","education_level","employment_status","loan_purpose"]:
@@ -383,9 +389,11 @@ def main(args):
         if collapsed is not None:
             # overwrite column with collapsed ordinal
             df_all_mapped[g] = collapsed
-            print(df_all_mapped[g])
 
     # Separate back train/test
+    # ensure __dataset__ is still string (in case)
+    if df_all_mapped["__dataset__"].dtype != object:
+        df_all_mapped["__dataset__"] = df_all_mapped["__dataset__"].astype(str)
     df_train2 = df_all_mapped[df_all_mapped["__dataset__"] == "train"].drop(columns=["__dataset__"]).reset_index(drop=True)
     df_test2 = df_all_mapped[df_all_mapped["__dataset__"] == "test"].drop(columns=["__dataset__"]).reset_index(drop=True)
 
@@ -432,47 +440,76 @@ def main(args):
 
     results = {}
 
-    # Logistic Regression
+
+    test_ids = None
+    if "id" in df_test2.columns:
+        test_ids = df_test2["id"].values
+    else:
+        test_ids = np.arange(Xw_test_scaled.shape[0])
+
     try:
         lr = LogisticRegression(max_iter=1000)
         lr.fit(X_tr, y_tr)
         p_val = lr.predict_proba(X_val)[:,1]
         results['LogisticRegression'] = (p_val, lr)
         print("\nTrained LogisticRegression")
+
+        try:
+            probs_test = lr.predict_proba(Xw_test_scaled)[:,1]
+            save_test_predictions("LogisticRegression", test_ids, probs_test)
+        except Exception as e:
+            print("Failed saving LogisticRegression test preds:", e)
     except Exception as e:
         print("LogisticRegression failed:", e)
 
-    # GaussianNB
     try:
         gnb = GaussianNB()
         gnb.fit(X_tr, y_tr)
         p_val = gnb.predict_proba(X_val)[:,1]
         results['GaussianNB'] = (p_val, gnb)
         print("Trained GaussianNB")
+        try:
+            probs_test = gnb.predict_proba(Xw_test_scaled)[:,1]
+            save_test_predictions("GaussianNB", test_ids, probs_test)
+        except Exception as e:
+            print("Failed saving GaussianNB test preds:", e)
     except Exception as e:
         print("GaussianNB failed:", e)
 
-    # Gaussian copula conditional
     try:
         X_tmp_tr, X_tmp_val, y_tmp_tr, y_tmp_val = train_test_split(Xw, y.values, test_size=0.2, random_state=42, stratify=stratify_arg)
         p_val = multivariate_gaussian_conditional_predict(pd.DataFrame(X_tmp_tr, columns=feature_cols), pd.Series(y_tmp_tr), pd.DataFrame(X_tmp_val, columns=feature_cols))
         results['GaussianCopulaConditional'] = (p_val, None)
         print("Computed Multivariate Gaussian conditional model predictions")
+        try:
+            preds_test = multivariate_gaussian_conditional_predict(pd.DataFrame(Xw, columns=feature_cols), pd.Series(y.reset_index(drop=True)), pd.DataFrame(Xw_test, columns=feature_cols))
+            save_test_predictions("GaussianCopulaConditional", test_ids, preds_test)
+        except Exception as e:
+            print("Failed saving GaussianCopulaConditional test preds:", e)
     except Exception as e:
         print("Gaussian copula conditional model failed:", e)
 
-    # ARIMA with exogenous
     try:
+        # Use a train/val split for validation earlier, but for test preds attempt full-fit if statsmodels available
         X_arima = Xw.reset_index(drop=True)
         X_ar_tr, X_ar_val, y_ar_tr, y_ar_val = train_test_split(X_arima, y.values, test_size=0.2, random_state=42, stratify=stratify_arg)
         p_val = fit_arima_predict(y_ar_tr, X_ar_tr, X_ar_val)
         if p_val is not None:
             results['ARIMA_exog'] = (p_val, None)
             print("ARIMA exog completed")
+
+            if HAS_STATS:
+                try:
+                    preds_test = fit_arima_predict(y.values, Xw.reset_index(drop=True), pd.DataFrame(Xw_test, columns=feature_cols))
+                    if preds_test is not None:
+                        save_test_predictions("ARIMA_exog", test_ids, preds_test)
+                except Exception as e:
+                    print("Failed saving ARIMA_exog test preds:", e)
+        else:
+            print("ARIMA returned no predictions for validation.")
     except Exception as e:
         print("ARIMA modeling skipped/failed:", e)
 
-    # Keras CNN & RNN
     if HAS_TF:
         try:
             n_feats = Xw_scaled.shape[1]
@@ -484,18 +521,27 @@ def main(args):
             p_val = cnn.predict(X_val_k).ravel()
             results['Keras_CNN'] = (p_val, cnn)
             print("Trained Keras CNN")
+            try:
+                preds_test = cnn.predict(Xw_test_scaled.reshape((-1, n_feats, 1))).ravel()
+                save_test_predictions("Keras_CNN", test_ids, preds_test)
+            except Exception as e:
+                print("Failed saving Keras_CNN test preds:", e)
 
             rnn = build_keras_rnn(input_shape=(n_feats,1))
             rnn.fit(X_tr_k, y_tr_k, epochs=30, batch_size=16, validation_data=(X_val_k, y_val_k), verbose=0)
             p_val = rnn.predict(X_val_k).ravel()
             results['Keras_RNN'] = (p_val, rnn)
             print("Trained Keras RNN")
+            try:
+                preds_test = rnn.predict(Xw_test_scaled.reshape((-1, n_feats, 1))).ravel()
+                save_test_predictions("Keras_RNN", test_ids, preds_test)
+            except Exception as e:
+                print("Failed saving Keras_RNN test preds:", e)
         except Exception as e:
             print("Keras models failed:", e)
     else:
         print("\nTensorFlow/Keras not available, skipping CNN/RNN.")
 
-    # Evaluate models on deterministic validation split
     X_full = Xw_scaled
     y_full = y.values
     _, X_val_idx = train_test_split(np.arange(len(y_full)), test_size=0.2, random_state=42, stratify=stratify_arg)
@@ -523,7 +569,6 @@ def main(args):
         except Exception as e:
             print(f"Evaluation failed for {name}:", e)
 
-    # Choose best
     best_name = None
     best_auc = -np.inf
     for name, statsd in eval_results.items():
@@ -543,7 +588,6 @@ def main(args):
 
     print("\nBest model selected:", best_name)
 
-    # Retrain best model on full training data and predict on test set
     final_probs = None
     if best_name is None and 'LogisticRegression' in results:
         best_name = 'LogisticRegression'
@@ -570,7 +614,6 @@ def main(args):
             print("Retrain/predict with best model failed:", e)
             final_probs = None
 
-    # Fallbacks
     if final_probs is None:
         fallback_order = ['LogisticRegression','GaussianNB','GaussianCopulaConditional']
         for f in fallback_order:
@@ -593,11 +636,15 @@ def main(args):
         final_probs = np.full(Xw_test_scaled.shape[0], y.mean())
         print("Using constant mean predictor as final fallback.")
 
-    # Save predictions
     out_df = df_test2.copy()
-    out_df['pred_prob_loan_paid_back'] = final_probs
+    out_df['pred_prob_loan_paid_back'] = np.round(np.clip(final_probs, 0.0, 1.0), 4)
     out_df.to_csv(out_path, index=False)
-    print(f"\nSaved predictions to {out_path} using model {best_name}")
+    print(f"\nSaved final predictions to {out_path} using model {best_name}")
+
+    try:
+        save_test_predictions(f"FINAL_{best_name}", test_ids, final_probs, out_prefix="predictions")
+    except Exception:
+        pass
 
     # Save scaler and best model
     try:
